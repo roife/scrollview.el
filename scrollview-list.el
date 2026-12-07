@@ -55,25 +55,37 @@
                (buffer-substring-no-properties
                 (line-beginning-position) (line-end-position))))))))
 
+(defun scrollview--signs-buffer-variant-name (variant)
+  "Return a comparable string name for VARIANT without unnecessary formatting."
+  (cond
+   ((null variant) "")
+   ((symbolp variant) (symbol-name variant))
+   ((stringp variant) variant)
+   (t (format "%s" variant))))
+
 (defun scrollview--signs-buffer-item-less-p (item-a item-b)
   "Return non-nil when sign ITEM-A should precede ITEM-B."
   (let* ((line-a (car item-a))
-         (line-b (car item-b))
-         (spec-a (cdr item-a))
-         (spec-b (cdr item-b))
-         (priority-a (scrollview--sign-spec-priority spec-a))
-         (priority-b (scrollview--sign-spec-priority spec-b))
-         (group-a (symbol-name (scrollview--sign-spec-group spec-a)))
-         (group-b (symbol-name (scrollview--sign-spec-group spec-b)))
-         (variant-a (format "%s" (or (scrollview--sign-spec-variant spec-a) "")))
-         (variant-b (format "%s" (or (scrollview--sign-spec-variant spec-b) ""))))
-    (cond
-     ((/= line-a line-b) (< line-a line-b))
-     ((/= priority-a priority-b) (> priority-a priority-b))
-     ((not (string= group-a group-b)) (string< group-a group-b))
-     ((not (string= variant-a variant-b)) (string< variant-a variant-b))
-     (t (< (scrollview--sign-spec-id spec-a)
-           (scrollview--sign-spec-id spec-b))))))
+         (line-b (car item-b)))
+    (if (/= line-a line-b)
+        (< line-a line-b)
+      (let* ((spec-a (cdr item-a))
+             (spec-b (cdr item-b))
+             (priority-a (scrollview--sign-spec-priority spec-a))
+             (priority-b (scrollview--sign-spec-priority spec-b)))
+        (if (/= priority-a priority-b)
+            (> priority-a priority-b)
+          (let ((group-a (scrollview--sign-spec-group spec-a))
+                (group-b (scrollview--sign-spec-group spec-b)))
+            (if (not (eq group-a group-b))
+                (string< (symbol-name group-a) (symbol-name group-b))
+              (let ((var-a (scrollview--sign-spec-variant spec-a))
+                    (var-b (scrollview--sign-spec-variant spec-b)))
+                (if (not (equal var-a var-b))
+                    (string< (scrollview--signs-buffer-variant-name var-a)
+                             (scrollview--signs-buffer-variant-name var-b))
+                  (< (scrollview--sign-spec-id spec-a)
+                     (scrollview--sign-spec-id spec-b)))))))))))
 
 (defun scrollview--signs-buffer-same-item-p (item-a item-b)
   "Return non-nil when ITEM-A and ITEM-B are the same collected sign."
@@ -91,34 +103,54 @@
       (unless window
         (user-error "The scrollview source buffer is not displayed"))
       (setq scrollview--signs-buffer-source-window window)
-      (let (previous)
-        (dolist (item (sort (copy-sequence
-                             (scrollview--collect-sign-items window))
-                            #'scrollview--signs-buffer-item-less-p))
-          (unless (and previous
-                       (scrollview--signs-buffer-same-item-p previous item))
-            (let* ((line (car item))
-                   (spec (cdr item))
-                   (group (scrollview--sign-spec-group spec))
-                   (variant (scrollview--sign-spec-variant spec))
-                   (priority (scrollview--sign-spec-priority spec))
-                   (face (scrollview--sign-spec-face spec))
-                   (line-data (scrollview--signs-buffer-line-data source line))
-                   (marker (car line-data))
-                   (text (cadr line-data))
-                   (id (list :marker marker
-                             :line line
-                             :priority priority
-                             :spec-id (scrollview--sign-spec-id spec))))
-              (push (list id
-                          (vector (number-to-string line)
-                                  (symbol-name group)
-                                  (propertize (format "%s" (or variant ""))
-                                              'face face)
-                                  (number-to-string priority)
-                                  text))
-                    entries)))
-          (setq previous item))))
+      (let ((sorted (sort (copy-sequence
+                           (scrollview--collect-sign-items window))
+                          #'scrollview--signs-buffer-item-less-p))
+            previous)
+        (when sorted
+          (with-current-buffer source
+            (save-restriction
+              (widen)
+              (save-excursion
+                (goto-char (point-min))
+                (let ((cur-line 1)
+                      cached-line cached-marker cached-text)
+                  (dolist (item sorted)
+                    (unless (and previous
+                                 (scrollview--signs-buffer-same-item-p
+                                  previous item))
+                      (let* ((line (car item))
+                             (spec (cdr item))
+                             (group (scrollview--sign-spec-group spec))
+                             (variant (scrollview--sign-spec-variant spec))
+                             (priority (scrollview--sign-spec-priority spec))
+                             (face (scrollview--sign-spec-face spec)))
+                        (unless (eql line cached-line)
+                          (when (/= line cur-line)
+                            (forward-line (- line cur-line))
+                            (setq cur-line line))
+                          (let ((bol (line-beginning-position)))
+                            (setq cached-line line
+                                  cached-marker (copy-marker bol)
+                                  cached-text
+                                  (string-trim-right
+                                   (buffer-substring-no-properties
+                                    bol (line-end-position))))))
+                        (let ((id (list :marker cached-marker
+                                        :line line
+                                        :priority priority
+                                        :spec-id (scrollview--sign-spec-id spec))))
+                          (push (list id
+                                      (vector (number-to-string line)
+                                              (symbol-name group)
+                                              (propertize
+                                               (scrollview--signs-buffer-variant-name
+                                                variant)
+                                               'face face)
+                                              (number-to-string priority)
+                                              cached-text))
+                                entries))))
+                    (setq previous item)))))))))
     (nreverse entries)))
 
 (defun scrollview--signs-buffer-entry-marker (&optional position)

@@ -152,6 +152,9 @@ The foreground is synchronized from `diff-removed'."
 (defvar scrollview--sign-render-face-cache (make-hash-table :test #'equal)
   "Hash table mapping source sign faces to cached render face data.")
 
+(defvar scrollview--face-generation 0
+  "Generation incremented whenever synchronized scrollview faces change.")
+
 (defvar scrollview--thumb-face-state nil
   "Cached state for `scrollview-thumb-face' synchronization.")
 
@@ -163,10 +166,8 @@ The foreground is synchronized from `diff-removed'."
 
 (defun scrollview--selection-color ()
   "Return the best available color for the current selection."
-  (cl-labels ((color (face attribute)
-                (scrollview--face-color face attribute)))
-    (or (color 'region :background)
-        (color 'highlight :background))))
+  (or (scrollview--face-color 'region :background)
+      (scrollview--face-color 'highlight :background)))
 
 (defun scrollview--usable-color-p (color)
   "Return non-nil if COLOR is suitable for a fringe face."
@@ -178,20 +179,22 @@ The foreground is synchronized from `diff-removed'."
 (defun scrollview--sync-thumb-face (&rest _)
   "Synchronize the scrollbar thumb with the current selection color."
   (let* ((color (scrollview--selection-color))
-         (state (if color (list :color color) (list :fallback t))))
-    (unless (equal state scrollview--thumb-face-state)
+         (state (or color :fallback)))
+    (unless (or (eq state scrollview--thumb-face-state)
+                (equal state scrollview--thumb-face-state))
       (setq scrollview--thumb-face-state state)
-      (if (plist-get state :color)
+      (if color
           (set-face-attribute 'scrollview-thumb-face nil
                               :inherit nil
-                              :foreground (plist-get state :color)
-                              :background (plist-get state :color)
+                              :foreground color
+                              :background color
                               :inverse-video nil)
         (set-face-attribute 'scrollview-thumb-face nil
                             :inherit 'region
                             :foreground 'unspecified
                             :background 'unspecified
                             :inverse-video t))
+      (cl-incf scrollview--face-generation)
       (clrhash scrollview--sign-render-face-cache))))
 
 (defun scrollview--face-color (face attribute)
@@ -200,39 +203,50 @@ The foreground is synchronized from `diff-removed'."
     (when (scrollview--usable-color-p value)
       value)))
 
-(defun scrollview--sync-source-faces (entries state-symbol)
-  "Synchronize sign faces from ENTRIES, caching state in STATE-SYMBOL."
-  (let ((state
-         (cl-loop for (key target inherit source-face) in entries
-                  collect (list key target inherit
-                                (or (scrollview--face-color
-                                     source-face :foreground)
-                                    'unspecified)))))
-    (unless (equal state (symbol-value state-symbol))
-      (set state-symbol state)
-      (pcase-dolist (`(,_ ,target ,inherit ,color) state)
-        (set-face-attribute target nil
-                            :inherit inherit
-                            :foreground color
-                            :background 'unspecified
-                            :inverse-video nil))
+(defun scrollview--sync-three-source-faces
+    (state-symbol t0 i0 s0 t1 i1 s1 t2 i2 s2)
+  "Synchronize three sign faces from source faces without fast-path allocation.
+T0/T1/T2 are target faces, I0/I1/I2 are inherited faces, and S0/S1/S2 are
+source faces.  Cached foreground colors are stored in STATE-SYMBOL."
+  (let ((c0 (or (scrollview--face-color s0 :foreground) 'unspecified))
+        (c1 (or (scrollview--face-color s1 :foreground) 'unspecified))
+        (c2 (or (scrollview--face-color s2 :foreground) 'unspecified))
+        (state (symbol-value state-symbol)))
+    (unless (and (vectorp state)
+                 (= (length state) 3)
+                 (or (eq c0 (aref state 0)) (equal c0 (aref state 0)))
+                 (or (eq c1 (aref state 1)) (equal c1 (aref state 1)))
+                 (or (eq c2 (aref state 2)) (equal c2 (aref state 2))))
+      (if (and (vectorp state) (= (length state) 3))
+          (progn
+            (aset state 0 c0)
+            (aset state 1 c1)
+            (aset state 2 c2))
+        (set state-symbol (vector c0 c1 c2)))
+      (set-face-attribute t0 nil :inherit i0 :foreground c0
+                          :background 'unspecified :inverse-video nil)
+      (set-face-attribute t1 nil :inherit i1 :foreground c1
+                          :background 'unspecified :inverse-video nil)
+      (set-face-attribute t2 nil :inherit i2 :foreground c2
+                          :background 'unspecified :inverse-video nil)
+      (cl-incf scrollview--face-generation)
       (clrhash scrollview--sign-render-face-cache))))
 
 (defun scrollview--sync-diagnostic-faces (&rest _)
   "Synchronize diagnostic sign faces with diagnostic source faces."
-  (scrollview--sync-source-faces
-   '((:error scrollview-diagnostic-error-face error error)
-     (:warning scrollview-diagnostic-warning-face warning warning)
-     (:info scrollview-diagnostic-info-face success success))
-   'scrollview--diagnostic-face-state))
+  (scrollview--sync-three-source-faces
+   'scrollview--diagnostic-face-state
+   'scrollview-diagnostic-error-face 'error 'error
+   'scrollview-diagnostic-warning-face 'warning 'warning
+   'scrollview-diagnostic-info-face 'success 'success))
 
 (defun scrollview--sync-vc-faces (&rest _)
   "Synchronize VC sign faces with diff source faces."
-  (scrollview--sync-source-faces
-   '((:add scrollview-vc-add-face diff-added diff-added)
-     (:change scrollview-vc-change-face diff-changed diff-changed)
-     (:delete scrollview-vc-delete-face diff-removed diff-removed))
-   'scrollview--vc-face-state))
+  (scrollview--sync-three-source-faces
+   'scrollview--vc-face-state
+   'scrollview-vc-add-face 'diff-added 'diff-added
+   'scrollview-vc-change-face 'diff-changed 'diff-changed
+   'scrollview-vc-delete-face 'diff-removed 'diff-removed))
 
 (defun scrollview--sync-faces (&rest _)
   "Synchronize scrollview faces with theme and source faces."
@@ -240,34 +254,70 @@ The foreground is synchronized from `diff-removed'."
   (scrollview--sync-diagnostic-faces)
   (scrollview--sync-vc-faces))
 
-(defun scrollview--sign-render-face (face highlighted)
+(defun scrollview--thumb-render-background ()
+  "Return the current background color for highlighted sign faces."
+  (or (scrollview--face-color 'scrollview-thumb-face :background)
+      (scrollview--selection-color)
+      'unspecified))
+
+(defun scrollview--sign-render-face (face highlighted &optional thumb-background)
   "Return a render face for sign FACE.
-When HIGHLIGHTED is non-nil, use the scrollbar thumb background.  Otherwise,
-render without painting a background."
+When HIGHLIGHTED is non-nil, use the scrollbar thumb background (or
+THUMB-BACKGROUND when precomputed).  Otherwise, render without painting a
+background."
   (if (not (symbolp face))
       face
     (let* ((foreground (or (scrollview--face-color face :foreground)
                            'unspecified))
-           (background (or (and highlighted
-                                (or (scrollview--face-color 'scrollview-thumb-face :background)
-                                    (scrollview--selection-color)))
-                           'unspecified))
-           (key (list face highlighted foreground background))
-           (render-face (gethash key scrollview--sign-render-face-cache)))
-      (unless render-face
-        (setq render-face
-              (intern (format "scrollview--render-sign-%s-%s"
-                              face
-                              (if highlighted "highlight" "plain"))))
-        (unless (facep render-face)
-          (make-face render-face))
-        (set-face-attribute render-face nil
-                            :inherit nil
-                            :foreground foreground
-                            :background background
-                            :inverse-video nil)
-        (puthash key render-face scrollview--sign-render-face-cache))
-      render-face)))
+           (background (if highlighted
+                           (or thumb-background
+                               (scrollview--thumb-render-background))
+                         'unspecified))
+           (entry (gethash face scrollview--sign-render-face-cache)))
+      (unless (vectorp entry)
+        (setq entry (make-vector 5 nil))
+        (puthash face entry scrollview--sign-render-face-cache))
+      (if highlighted
+          (let ((render-face (aref entry 4)))
+            (if (and render-face
+                     (or (eq foreground (aref entry 2))
+                         (equal foreground (aref entry 2)))
+                     (or (eq background (aref entry 3))
+                         (equal background (aref entry 3))))
+                render-face
+              (unless render-face
+                (setq render-face
+                      (intern (format "scrollview--render-sign-%s-highlight"
+                                      face)))
+                (unless (facep render-face)
+                  (make-face render-face))
+                (aset entry 4 render-face))
+              (set-face-attribute render-face nil
+                                  :inherit nil
+                                  :foreground foreground
+                                  :background background
+                                  :inverse-video nil)
+              (aset entry 2 foreground)
+              (aset entry 3 background)
+              render-face))
+        (let ((render-face (aref entry 1)))
+          (if (and render-face
+                   (or (eq foreground (aref entry 0))
+                       (equal foreground (aref entry 0))))
+              render-face
+            (unless render-face
+              (setq render-face
+                    (intern (format "scrollview--render-sign-%s-plain" face)))
+              (unless (facep render-face)
+                (make-face render-face))
+              (aset entry 1 render-face))
+            (set-face-attribute render-face nil
+                                :inherit nil
+                                :foreground foreground
+                                :background 'unspecified
+                                :inverse-video nil)
+            (aset entry 0 foreground)
+            render-face))))))
 
 (scrollview--sync-faces)
 (advice-add 'enable-theme :after #'scrollview--sync-faces)

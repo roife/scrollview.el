@@ -112,24 +112,48 @@ decided by the presence of live isearch lazy highlight overlays."
   "Return buffer lines matching PATTERN.
 When REGEXP is non-nil, search with `re-search-forward'; otherwise search
 literally with `search-forward'."
-  (let ((tracker (scrollview--make-line-tracker))
-        lines)
+  (let* ((cur-pos (point-min))
+         (cur-line (line-number-at-pos cur-pos t))
+         (single-line-literal (and (not regexp)
+                                   (not (string-search "\n" pattern))))
+         lines)
     (save-excursion
       (save-match-data
-        (goto-char (point-min))
+        (goto-char cur-pos)
         (condition-case nil
             (catch 'done
               (while (if regexp
                          (re-search-forward pattern nil t)
                        (search-forward pattern nil t))
-                (let ((line (scrollview--tracked-line-number
-                             (match-beginning 0) tracker)))
-                  (unless (and lines (= line (car lines)))
-                    (push line lines)))
-                (when (= (match-beginning 0) (match-end 0))
-                  (if (eobp)
-                      (throw 'done nil)
-                    (forward-char 1)))))
+                (let ((mb (match-beginning 0))
+                      (me (match-end 0)))
+                  (when (> mb cur-pos)
+                    (setq cur-line (+ cur-line
+                                      (scrollview--count-newlines cur-pos mb))
+                          cur-pos mb))
+                  (unless (and lines (= cur-line (car lines)))
+                    (push cur-line lines))
+                  (cond
+                   (single-line-literal
+                    (if (search-forward "\n" nil t)
+                        (setq cur-pos (point)
+                              cur-line (1+ cur-line))
+                      (throw 'done nil)))
+                   ((= mb me)
+                    (if (search-forward "\n" nil t)
+                        (setq cur-pos (point)
+                              cur-line (1+ cur-line))
+                      (throw 'done nil)))
+                   (t
+                    ;; For regexp or multiline literal patterns, skip the rest
+                    ;; of the current line when the match stays on one line.
+                    (unless (save-excursion
+                              (goto-char mb)
+                              (search-forward "\n" me t))
+                      (if (search-forward "\n" nil t)
+                          (setq cur-pos (point)
+                                cur-line (1+ cur-line))
+                        (throw 'done nil))))))))
           (error nil))))
     (nreverse lines)))
 
@@ -181,20 +205,43 @@ literally with `search-forward'."
          :generation scrollview--diagnostic-state-generation)
    (lambda ()
      (let ((buffer-lines (scrollview--line-count))
-           (result (list (cons 'error nil)
-                         (cons 'warning nil)
-                         (cons 'info nil))))
+           (pmin (point-min))
+           (pmax (point-max))
+           entries
+           errors warnings infos)
        (when (fboundp 'flymake-diagnostics)
-         (dolist (diag (flymake-diagnostics (point-min) (point-max)))
-           (let* ((level (scrollview--diagnostic-level
-                          (flymake-diagnostic-type diag)))
-                  (cell (assq level result)))
-             (when-let* ((line (scrollview--flymake-diagnostic-line diag)))
-               (setcdr cell (cons line (cdr cell)))))))
-       (mapcar (lambda (cell)
-                 (cons (car cell)
-                       (scrollview--clamp-lines (cdr cell) buffer-lines)))
-               result)))))
+         (dolist (diag (flymake-diagnostics pmin pmax))
+           (let ((beg (flymake-diagnostic-beg diag)))
+             (when (and (integerp beg) (<= pmin beg) (<= beg pmax))
+               (push (cons beg
+                           (scrollview--diagnostic-level
+                            (flymake-diagnostic-type diag)))
+                     entries)))))
+       (when entries
+         (setq entries (sort entries (lambda (a b) (< (car a) (car b)))))
+         (let* ((cur-pos (caar entries))
+                (cur-line (line-number-at-pos cur-pos t)))
+           (dolist (entry entries)
+             (let ((beg (car entry))
+                   (level (cdr entry)))
+               (when (> beg cur-pos)
+                 (setq cur-line (+ cur-line
+                                   (scrollview--count-newlines cur-pos beg))
+                       cur-pos beg))
+               (let ((line (min buffer-lines (max 1 cur-line))))
+                 (pcase level
+                   ('error
+                    (unless (and errors (= line (car errors)))
+                      (push line errors)))
+                   ('warning
+                    (unless (and warnings (= line (car warnings)))
+                      (push line warnings)))
+                   (_
+                    (unless (and infos (= line (car infos)))
+                      (push line infos)))))))))
+       (list (cons 'error (nreverse errors))
+             (cons 'warning (nreverse warnings))
+             (cons 'info (nreverse infos)))))))
 
 (defun scrollview--collect-diagnostic-lines (level &rest _)
   "Collect Flymake diagnostic lines for LEVEL."
@@ -215,18 +262,26 @@ literally with `search-forward'."
   "Return lines carrying Highlight Changes text PROPERTY."
   (let ((pos (point-min))
         (limit (point-max))
+        (tracker nil)
+        (last-line 0)
         lines)
     (while (< pos limit)
       (let* ((value (get-text-property pos property))
              (next (or (next-single-property-change
                         pos property nil limit)
                        limit)))
-        (when value
-          (setq lines
-                (nconc (scrollview--property-range-lines pos next)
-                       lines)))
+        (when (and value (< pos next))
+          (unless tracker
+            (setq tracker (cons pos (line-number-at-pos pos t))))
+          (let* ((start-line (scrollview--tracked-line-number pos tracker))
+                 (end-line (scrollview--tracked-line-number (1- next) tracker))
+                 (line (max start-line (1+ last-line))))
+            (while (<= line end-line)
+              (push line lines)
+              (setq last-line line
+                    line (1+ line)))))
         (setq pos next)))
-    (scrollview--dedupe-sorted-lines lines)))
+    (nreverse lines)))
 
 (defun scrollview--highlight-changes-lines ()
   "Return Highlight Changes lines grouped by variant."
@@ -256,11 +311,15 @@ literally with `search-forward'."
 
 (defun scrollview--overlay-lines (overlays)
   "Return sorted unique current-buffer lines for OVERLAYS."
-  (scrollview--dedupe-sorted-lines
-   (cl-loop for overlay in overlays
-            for line = (scrollview--overlay-line overlay)
-            when line
-            collect line)))
+  (let ((buffer (current-buffer))
+        positions)
+    (dolist (overlay overlays)
+      (when (and (overlayp overlay)
+                 (eq (overlay-buffer overlay) buffer))
+        (let ((start (overlay-start overlay)))
+          (when (integerp start)
+            (push start positions)))))
+    (scrollview--positions-to-lines positions)))
 
 (defun scrollview--symbol-overlay-overlays ()
   "Return active symbol-overlay overlays for the current buffer."
@@ -325,19 +384,29 @@ literally with `search-forward'."
      (lambda ()
        (when (and file
                   (require 'bookmark nil t)
-                  (boundp 'bookmark-alist))
-         (scrollview--dedupe-sorted-lines
-          (cl-loop for bookmark in bookmark-alist
-                   for bookmark-file = (scrollview--bookmark-record-filename
-                                        bookmark)
-                   for position = (scrollview--bookmark-record-position
-                                   bookmark)
-                   for line = (and (scrollview--same-file-p
-                                    file bookmark-file)
-                                   (scrollview--bookmark-position-line
-                                    position))
-                   when line
-                   collect line)))))))
+                  (boundp 'bookmark-alist)
+                  bookmark-alist)
+         (let* ((expanded-file (expand-file-name file))
+                (file-exists (and (not (file-remote-p expanded-file))
+                                  (file-exists-p expanded-file)))
+                (pmin (point-min))
+                (pmax (point-max))
+                positions)
+           (dolist (bookmark bookmark-alist)
+             (let ((bookmark-file (scrollview--bookmark-record-filename
+                                   bookmark))
+                   (position (scrollview--bookmark-record-position
+                              bookmark)))
+               (when (and (integerp position)
+                          (stringp bookmark-file))
+                 (let ((expanded-bm (expand-file-name bookmark-file)))
+                   (when (or (equal expanded-file expanded-bm)
+                             (and file-exists
+                                  (not (file-remote-p expanded-bm))
+                                  (ignore-errors
+                                    (file-equal-p expanded-file expanded-bm))))
+                     (push (min pmax (max pmin position)) positions))))))
+           (scrollview--positions-to-lines positions)))))))
 
 (defun scrollview--collect-bookmark-lines (_window)
   "Collect bookmark lines for the current buffer."
@@ -350,8 +419,12 @@ literally with `search-forward'."
 (defun scrollview--eglot-highlight-overlays ()
   "Return active Eglot document-highlight overlays for the current buffer."
   (when (and (boundp 'eglot--highlights)
-             (listp eglot--highlights))
-    (seq-filter #'overlayp eglot--highlights)))
+             (consp eglot--highlights))
+    (let (result)
+      (dolist (item eglot--highlights)
+        (when (overlayp item)
+          (push item result)))
+      (nreverse result))))
 
 (defun scrollview--eglot-highlight-token-value (overlays)
   "Return a cache token for current-buffer Eglot highlight OVERLAYS."
@@ -365,20 +438,23 @@ literally with `search-forward'."
   "Return non-nil when OVERLAYS exactly match saved TOKEN.
 The comparison walks both inputs without constructing a current-state
 snapshot, so an unchanged command allocates no per-overlay cons cells."
-  (catch 'different
-    (let ((current overlays)
-          (saved token))
-      (while current
-        (let ((overlay (pop current)))
-          (when (and (overlayp overlay) (eq (overlay-buffer overlay) (current-buffer)))
-            (unless saved
-              (throw 'different nil))
-            (let ((entry (pop saved)))
+  (let ((buffer (current-buffer))
+        (current overlays)
+        (saved token)
+        (match t))
+    (while (and current match)
+      (let ((overlay (car current)))
+        (setq current (cdr current))
+        (when (and (overlayp overlay) (eq (overlay-buffer overlay) buffer))
+          (if (null saved)
+              (setq match nil)
+            (let ((entry (car saved)))
+              (setq saved (cdr saved))
               (unless (and (eql (overlay-start overlay) (nth 0 entry))
                            (eql (overlay-end overlay) (nth 1 entry))
                            (equal (overlay-get overlay 'face) (nth 2 entry)))
-                (throw 'different nil))))))
-      (null saved))))
+                (setq match nil)))))))
+    (and match (null saved))))
 
 (defun scrollview--eglot-highlight-lines ()
   "Return lines highlighted by Eglot documentHighlight overlays."
@@ -397,19 +473,24 @@ snapshot, so an unchanged command allocates no per-overlay cons cells."
 
 (defun scrollview--smerge-conflict-overlays ()
   "Return existing smerge conflict overlays in the current buffer."
-  (sort
-   (seq-filter
-    (lambda (overlay)
-      (and (overlayp overlay)
-           (eq (overlay-buffer overlay) (current-buffer))
-           (eq (overlay-get overlay 'smerge) 'conflict)
-           (overlay-start overlay)
-           (overlay-end overlay)
-           (<= (point-min) (overlay-start overlay))
-           (<= (overlay-end overlay) (point-max))))
-    (overlays-in (point-min) (point-max)))
-   (lambda (left right)
-     (< (overlay-start left) (overlay-start right)))))
+  (when (fboundp 'smerge-match-conflict)
+    (let ((buffer (current-buffer))
+          (pmin (point-min))
+          (pmax (point-max))
+          matches)
+      (dolist (overlay (overlays-in pmin pmax))
+        (when (and (eq (overlay-get overlay 'smerge) 'conflict)
+                   (eq (overlay-buffer overlay) buffer))
+          (let ((start (overlay-start overlay))
+                (end (overlay-end overlay)))
+            (when (and start end (<= pmin start) (<= end pmax))
+              (push overlay matches)))))
+      (when matches
+        (if (cdr matches)
+            (sort matches
+                  (lambda (left right)
+                    (< (overlay-start left) (overlay-start right))))
+          matches)))))
 
 (defun scrollview--smerge-conflict-overlay-token (overlays)
   "Return a cache token describing smerge conflict OVERLAYS."
@@ -419,28 +500,27 @@ snapshot, so an unchanged command allocates no per-overlay cons cells."
 
 (defun scrollview--conflict-overlay-lines (overlays)
   "Return conflict marker lines represented by smerge OVERLAYS."
-  (let (top middle bottom)
-    (dolist (overlay overlays)
-      (let ((start (overlay-start overlay))
-            (end (overlay-end overlay)))
-        (when (and start end (< start end))
-          (save-excursion
-            (save-restriction
-              (save-match-data
-                (narrow-to-region start end)
-                (goto-char (point-min))
-                (condition-case nil
-                    (when (and (fboundp 'smerge-match-conflict)
-                               (smerge-match-conflict))
-                      (push (line-number-at-pos (match-beginning 0) t) top)
-                      (when (match-beginning 5)
-                        (push (line-number-at-pos (match-beginning 5) t)
-                              middle))
-                      (push (line-number-at-pos (match-end 3) t) bottom))
-                  (error nil))))))))
-    (list (cons 'top (scrollview--dedupe-sorted-lines top))
-          (cons 'middle (scrollview--dedupe-sorted-lines middle))
-          (cons 'bottom (scrollview--dedupe-sorted-lines bottom)))))
+  (let (top-pos middle-pos bottom-pos)
+    (when (fboundp 'smerge-match-conflict)
+      (dolist (overlay overlays)
+        (let ((start (overlay-start overlay))
+              (end (overlay-end overlay)))
+          (when (and start end (< start end))
+            (save-excursion
+              (save-restriction
+                (save-match-data
+                  (narrow-to-region start end)
+                  (goto-char (point-min))
+                  (condition-case nil
+                      (when (smerge-match-conflict)
+                        (push (match-beginning 0) top-pos)
+                        (when (match-beginning 5)
+                          (push (match-beginning 5) middle-pos))
+                        (push (match-end 3) bottom-pos))
+                    (error nil)))))))))
+    (list (cons 'top (scrollview--positions-to-lines top-pos))
+          (cons 'middle (scrollview--positions-to-lines middle-pos))
+          (cons 'bottom (scrollview--positions-to-lines bottom-pos)))))
 
 (defun scrollview--conflict-lines ()
   "Return marker lines from existing smerge conflict overlays."
@@ -487,10 +567,20 @@ snapshot, so an unchanged command allocates no per-overlay cons cells."
          :checker scrollview-spell-checker
          :generation scrollview--spell-state-generation)
    (lambda ()
-     (scrollview--dedupe-sorted-lines
-      (cl-loop for overlay in (overlays-in (point-min) (point-max))
-               when (scrollview--spell-overlay-p overlay)
-               collect (line-number-at-pos (overlay-start overlay) t))))))
+     (let ((checker scrollview-spell-checker)
+           (has-flyspell-p (fboundp 'flyspell-overlay-p))
+           positions)
+       (cond
+        ((eq checker 'flyspell)
+         (dolist (overlay (overlays-in (point-min) (point-max)))
+           (when (or (overlay-get overlay 'flyspell-overlay)
+                     (and has-flyspell-p (flyspell-overlay-p overlay)))
+             (push (overlay-start overlay) positions))))
+        ((eq checker 'jinx)
+         (dolist (overlay (overlays-in (point-min) (point-max)))
+           (when (eq (overlay-get overlay 'category) 'jinx-overlay)
+             (push (overlay-start overlay) positions)))))
+       (scrollview--positions-to-lines positions)))))
 
 (defun scrollview--collect-spell-lines (_window)
   "Collect spelling error lines from the selected spell checker."
@@ -527,27 +617,27 @@ snapshot, so an unchanged command allocates no per-overlay cons cells."
          :generation scrollview--vc-state-generation)
    (lambda ()
      (let ((buffer-lines (scrollview--line-count))
-           (result (list (cons 'add nil)
-                         (cons 'change nil)
-                         (cons 'delete nil))))
+           adds changes deletes)
        (dolist (hunk (scrollview--diff-hl-hunks))
          (pcase-let ((`(,line ,inserts ,_deletes ,type) hunk))
-           (when-let* ((variant (pcase type
-                                  ('insert 'add)
-                                  ('change 'change)
-                                  ('delete 'delete)))
-                       (cell (assq variant result)))
-             (setcdr cell (nconc (number-sequence
-                                  line (+ line (max 1
-                                                    (if (eq type 'delete)
-                                                        1
-                                                      inserts))
-                                          -1))
-                                 (cdr cell))))))
-       (mapcar (lambda (cell)
-                 (cons (car cell)
-                       (scrollview--clamp-lines (cdr cell) buffer-lines)))
-               result)))))
+           (when (integerp line)
+             (let* ((count (max 1 (if (eq type 'delete) 1 inserts)))
+                    (cur (min buffer-lines (max 1 line)))
+                    (end (min buffer-lines (max 1 (+ line count -1)))))
+               (pcase type
+                 ('insert
+                  (while (<= cur end)
+                    (push cur adds)
+                    (setq cur (1+ cur))))
+                 ('change
+                  (while (<= cur end)
+                    (push cur changes)
+                    (setq cur (1+ cur))))
+                 ('delete
+                  (push cur deletes)))))))
+       (list (cons 'add (scrollview--dedupe-sorted-lines adds))
+             (cons 'change (scrollview--dedupe-sorted-lines changes))
+             (cons 'delete (scrollview--dedupe-sorted-lines deletes)))))))
 
 (defun scrollview--collect-vc-lines (variant &rest _)
   "Collect VC sign lines for VARIANT."
@@ -716,11 +806,10 @@ snapshot, so an unchanged command allocates no per-overlay cons cells."
 (defun scrollview--after-eglot-post-command ()
   "Refresh Eglot signs when document-highlight overlays change."
   (when (and (bound-and-true-p scrollview-mode)
-             (scrollview-sign-group-active-p 'eglot)
-             (scrollview--eglot-available-p))
-    (let ((overlays (and (boundp 'eglot--highlights)
-                         (listp eglot--highlights)
-                         eglot--highlights)))
+             (boundp 'eglot--highlights)
+             (or eglot--highlights scrollview--eglot-highlight-token)
+             (scrollview-sign-group-active-p 'eglot))
+    (let ((overlays (and (listp eglot--highlights) eglot--highlights)))
       (unless (scrollview--eglot-highlight-token-matches-p
                overlays scrollview--eglot-highlight-token)
         (setq scrollview--eglot-highlight-token
